@@ -76,7 +76,8 @@ def word_fuzzy_match_score(input_stock_raw, target_symbol_norm, min_chars=3):
 def find_word_fuzzy_match(input_stock_raw, input_stock_norm, df_master, min_score=50):
     best_match, best_score, best_matched_words = None, 0, 0
     for _, row in df_master.iterrows():
-        for col_norm in ["SEM_TRADING_SYMBOL_NORM", "SEM_CUSTOM_SYMBOL_NORM"]:
+        # Match against trading symbol, short name (custom symbol) AND symbol name.
+        for col_norm in ["SEM_TRADING_SYMBOL_NORM", "SEM_CUSTOM_SYMBOL_NORM", "SM_SYMBOL_NAME_NORM"]:
             target_norm = row.get(col_norm, "")
             if not target_norm or len(target_norm) < 4:
                 continue
@@ -84,6 +85,53 @@ def find_word_fuzzy_match(input_stock_raw, input_stock_norm, df_master, min_scor
             if is_match and score > best_score and score >= min_score:
                 best_match, best_score, best_matched_words = row, score, matched_words
     return best_match, best_score, best_matched_words
+
+
+def find_top_candidates(input_stock_raw, df_master, k=3, exclude_secid=None):
+    """Best-N master rows for a stock, as human-readable labels (short name +
+    listed name + exchange). Shown to the reviewer on non-exact matches so they
+    can confirm the RIGHT security (e.g. Adani Energy Solutions vs Adani Power).
+    Only called for non-exact rows, so the full-master scan cost stays bounded.
+    """
+    scored: list[tuple[float, object]] = []
+    for _, row in df_master.iterrows():
+        best = 0.0
+        for col_norm in ("SEM_TRADING_SYMBOL_NORM", "SEM_CUSTOM_SYMBOL_NORM", "SM_SYMBOL_NAME_NORM"):
+            target_norm = row.get(col_norm, "")
+            if not target_norm or len(target_norm) < 3:
+                continue
+            _is_match, score, _mw = word_fuzzy_match_score(input_stock_raw, target_norm, 3)
+            if score > best:
+                best = score
+        if best > 0:
+            scored.append((best, row))
+    scored.sort(key=lambda t: t[0], reverse=True)
+
+    seen: set[str] = set()
+    labels: list[str] = []
+    for _score, row in scored:
+        secid = str(row.get("SEM_SMST_SECURITY_ID", "")).strip()
+        if exclude_secid and secid and secid == str(exclude_secid).strip():
+            continue
+        short = str(row.get("SEM_CUSTOM_SYMBOL", "") or row.get("SEM_TRADING_SYMBOL", "")).strip()
+        name = str(row.get("SM_SYMBOL_NAME", "")).strip()
+        exch = str(row.get("SEM_EXM_EXCH_ID", "")).strip()
+        # Dedupe by COMPANY (short name), not by exchange, so the reviewer sees
+        # distinct sibling companies (Adani Green / Adani Energy Solutions / …)
+        # rather than the same company listed on both NSE and BSE.
+        key = (short or name).upper()
+        if not key or key in seen:
+            continue
+        label = short or name
+        if short and name and name.upper() != short.upper():
+            label = f"{short} ({name})"
+        if exch:
+            label = f"{label} · {exch}"
+        seen.add(key)
+        labels.append(label)
+        if len(labels) >= k:
+            break
+    return labels
 
 
 def find_exact_match(input_norm, df_master, column_norm):
@@ -164,24 +212,37 @@ def run(job_folder):
             analysis = row.get("ANALYSIS", row.get("RATIONALE", ""))
             chart_type = row.get("CHART TYPE", "Daily")
 
+            method = "none"
             candidates = find_exact_match(input_stock_norm, df_master, "SEM_TRADING_SYMBOL_NORM")
+            if not candidates.empty:
+                method = "exact"
             if candidates.empty:
                 candidates = find_exact_match(input_stock_norm, df_master, "SEM_CUSTOM_SYMBOL_NORM")
+                if not candidates.empty:
+                    method = "exact"
             if candidates.empty:
                 candidates = find_exact_match(input_stock_norm, df_master, "SM_SYMBOL_NAME_NORM")
+                if not candidates.empty:
+                    method = "exact"
             if candidates.empty:
                 pm, _ov = find_prefix_match(input_stock_norm, df_master, "SEM_TRADING_SYMBOL_NORM", 70)
                 if pm is not None:
-                    candidates = pd.DataFrame([pm])
+                    candidates = pd.DataFrame([pm]); method = "prefix"
             if candidates.empty:
                 pm, _ov = find_prefix_match(input_stock_norm, df_master, "SEM_CUSTOM_SYMBOL_NORM", 70)
                 if pm is not None:
-                    candidates = pd.DataFrame([pm])
+                    candidates = pd.DataFrame([pm]); method = "prefix"
+            if candidates.empty:
+                pm, _ov = find_prefix_match(input_stock_norm, df_master, "SM_SYMBOL_NAME_NORM", 70)
+                if pm is not None:
+                    candidates = pd.DataFrame([pm]); method = "prefix"
             if candidates.empty:
                 fm, _sc, _mw = find_word_fuzzy_match(input_stock, input_stock_norm, df_master, 50)
                 if fm is not None:
-                    candidates = pd.DataFrame([fm])
+                    candidates = pd.DataFrame([fm]); method = "fuzzy"
 
+            # exact → trust; prefix → likely; fuzzy → verify; none → unmatched.
+            confidence = {"exact": "high", "prefix": "medium", "fuzzy": "low", "none": "none"}[method]
             match = candidates.sort_values(by="exchange_priority").iloc[0] if not candidates.empty else None
             base = {"DATE": date, "TIME": time, "INPUT STOCK": input_stock, "ANALYSIS": analysis, "CHART TYPE": chart_type}
             if match is not None:
@@ -196,6 +257,17 @@ def run(job_folder):
                 matched_count += 1
             else:
                 base.update({k: "" for k in ["STOCK SYMBOL", "LISTED NAME", "SHORT NAME", "SECURITY ID", "EXCHANGE", "INSTRUMENT"]})
+
+            # For anything that wasn't an exact hit, surface the real master options
+            # (short name + listed name) so the reviewer confirms the right security.
+            alternates = ""
+            if method != "exact":
+                secid = match.get("SEM_SMST_SECURITY_ID", "") if match is not None else None
+                alts = find_top_candidates(input_stock, df_master, k=3, exclude_secid=secid)
+                alternates = " | ".join(alts)
+            base["MATCH CONFIDENCE"] = confidence
+            base["MATCH METHOD"] = method
+            base["ALTERNATES"] = alternates
             results.append(base)
 
         os.makedirs(os.path.dirname(output_csv), exist_ok=True)

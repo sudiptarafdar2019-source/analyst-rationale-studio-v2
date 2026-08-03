@@ -30,6 +30,7 @@ from core.deps import get_current_user
 from core.permissions import require_perm
 from services import activity
 from services import pipeline
+from tools.step04_extract_analysis.runtime import coerce_confidence, items_to_text, text_to_items
 
 router = APIRouter(prefix="/jobs", tags=["review"])
 
@@ -38,12 +39,20 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 
 # --------------------------- schemas ---------------------------------------- #
+class ExtractItem(BaseModel):
+    stock: str
+    analysis: str
+    confidence: str = "moderate"
+
+
 class ExtractReviewOut(BaseModel):
-    text: str
+    items: list[ExtractItem]
 
 
 class ExtractReviewIn(BaseModel):
-    text: str
+    # New structured payload; `text` kept as a legacy fallback.
+    items: list[ExtractItem] | None = None
+    text: str | None = None
 
 
 class MappingReviewOut(BaseModel):
@@ -122,17 +131,66 @@ def _write_mapping_csv(path: str, rows: list[dict]) -> None:
 
 
 # --------------------------- extract gate ----------------------------------- #
-@router.get("/{job_id}/review/extract", response_model=ExtractReviewOut)
-def get_extract(job_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> ExtractReviewOut:
-    job = _load_owned(job_id, db, user)
-    jf = _jf(job_id)
-    # Prefer the (possibly already-edited) Step-5 input; fall back to raw extracted.
+def _load_extract_items(jf: str) -> list[ExtractItem]:
+    """Structured extracted calls for the review UI. Prefer extracted.json (has
+    confidence); fall back to parsing the STOCK\\nanalysis text (legacy jobs)."""
+    jpath = os.path.join(jf, "extracted.json")
+    if os.path.isfile(jpath):
+        try:
+            with open(jpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            raw = data.get("items") if isinstance(data, dict) else data
+            out: list[ExtractItem] = []
+            for it in raw or []:
+                stock = str(it.get("stock", "")).strip()
+                analysis = str(it.get("analysis", "")).strip()
+                if stock and analysis:
+                    out.append(ExtractItem(stock=stock, analysis=analysis,
+                                           confidence=coerce_confidence(it.get("confidence"))))
+            if out:
+                return out
+        except Exception:
+            pass
     for name in ("bulk-input-english.txt", "extracted.txt"):
         path = os.path.join(jf, name)
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
-                return ExtractReviewOut(text=f.read())
-    raise HTTPException(status_code=404, detail="Extracted text not available yet.")
+                return [ExtractItem(**it) for it in text_to_items(f.read())]
+    return []
+
+
+def _persist_extract(jf: str, body: ExtractReviewIn) -> None:
+    """Write both artefacts: extracted.json (structured, for re-display) and
+    bulk-input-english.txt (the STOCK\\nanalysis text Step 5 parses)."""
+    os.makedirs(jf, exist_ok=True)
+    if body.items is not None:
+        items = [{"stock": i.stock.strip(), "analysis": i.analysis.strip(),
+                  "confidence": coerce_confidence(i.confidence)}
+                 for i in body.items if i.stock.strip() and i.analysis.strip()]
+        text = items_to_text(items)
+    elif body.text is not None:  # legacy text payload
+        text = body.text
+        items = text_to_items(text)
+    else:
+        raise HTTPException(status_code=422, detail="Nothing to save — provide items.")
+    if not text.strip():
+        raise HTTPException(status_code=422, detail="Add at least one stock with its analysis.")
+    with open(os.path.join(jf, "extracted.json"), "w", encoding="utf-8") as f:
+        json.dump({"items": items}, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(jf, "bulk-input-english.txt"), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+@router.get("/{job_id}/review/extract", response_model=ExtractReviewOut)
+def get_extract(job_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> ExtractReviewOut:
+    _load_owned(job_id, db, user)
+    items = _load_extract_items(_jf(job_id))
+    if not items and not any(
+        os.path.isfile(os.path.join(_jf(job_id), n))
+        for n in ("extracted.json", "bulk-input-english.txt", "extracted.txt")
+    ):
+        raise HTTPException(status_code=404, detail="Extracted calls not available yet.")
+    return ExtractReviewOut(items=items)
 
 
 @router.post("/{job_id}/review/extract")
@@ -145,10 +203,7 @@ def post_extract(
 ) -> dict:
     job = _load_owned(job_id, db, user)
     _require_gate(job, GateKind.extract_review)
-    jf = _jf(job_id)
-    os.makedirs(jf, exist_ok=True)
-    with open(os.path.join(jf, "bulk-input-english.txt"), "w", encoding="utf-8") as f:
-        f.write(body.text)
+    _persist_extract(_jf(job_id), body)
     activity.log(db, user, "rationale:review", f"Reviewed step 4 (extract) of {job.title or 'a job'}", entity_type="job", entity_id=job.id)
     _resume(bg, db, job)
     return {"status": "running", "message": "Saved edits; resuming from step 5."}
@@ -162,15 +217,12 @@ def reedit_extract(
     db: Session = Depends(get_db),
     user: User = Depends(require_perm("rationale:review")),
 ) -> dict:
-    """Re-edit the already-reviewed extract (bulk-input-english.txt) AFTER the
-    gate has passed, then re-run from step 5. No GPT re-generation — the saved
-    edit is used verbatim; every later step's output is discarded and rebuilt."""
+    """Re-edit the already-reviewed extract AFTER the gate has passed, then re-run
+    from step 5. No GPT re-generation — the saved edit is used verbatim; every
+    later step's output is discarded and rebuilt."""
     job = _load_owned(job_id, db, user)
     _reeditable(job)
-    jf = _jf(job_id)
-    os.makedirs(jf, exist_ok=True)
-    with open(os.path.join(jf, "bulk-input-english.txt"), "w", encoding="utf-8") as f:
-        f.write(body.text)
+    _persist_extract(_jf(job_id), body)
     activity.log(db, user, "rationale:review", f"Re-edited step 4 (extract) of {job.title or 'a job'}", entity_type="job", entity_id=job.id)
     _rerun_from(bg, db, job, 5)
     return {"status": "running", "message": "Saved edits; re-running from step 5."}

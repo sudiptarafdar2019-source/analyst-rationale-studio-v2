@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 
 from services import ai_router
+from tools._identity import identity_block, parse_aliases
 from tools.step03_detect_speakers.schema import get_effective_config
 
 TASK = "speaker_detect"
@@ -60,10 +61,15 @@ def detect_speakers(text: str, overrides: dict | None = None) -> dict:
     cfg = get_effective_config(overrides)
     provider, model = ai_router.resolve_model(TASK, cfg.get("model"))
     target = (cfg.get("target_analyst_name") or "").strip()
+    aliases = parse_aliases(cfg.get("aliases", ""))
     base_prompt = cfg.get("system_prompt") or ""
+    # Prepend the shared identity block + the EXACT label string the target's
+    # turns must carry, so Step 4 can filter on it deterministically.
     system_prompt = (
-        (f"PRIMARY ANALYST TO IDENTIFY: {target}\nAlways label that speaker as "
-         f"'Analyst ({target})' in the output.\n\n" if target else "")
+        (identity_block(target, aliases)
+         + f"\nLabel EVERY turn spoken by the target with this EXACT label, "
+           f"unchanged, throughout the transcript:  Analyst ({target})\n\n"
+         if target else "")
         + base_prompt
     )
     max_tokens = int(cfg.get("max_output_tokens", 16384))

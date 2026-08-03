@@ -53,7 +53,7 @@ def job_folder(job_id) -> str:
 
 _STEP_ARTIFACTS = {
     1: ["transcripts"], 2: ["translated.txt"], 3: ["speakers.txt"],
-    4: ["extracted.txt", "bulk-input-english.txt"],
+    4: ["extracted.txt", "bulk-input-english.txt", "extracted.json"],
     5: ["analysis/bulk-input.csv"], 6: ["analysis/bulk-input-analysis.csv"],
     7: ["analysis/mapped_master_file.csv"], 8: ["analysis/stocks_with_cmp.csv"],
     9: ["analysis/stocks_with_charts.csv", "analysis/failed_charts.json", "charts"],
@@ -261,6 +261,11 @@ def _step_extract(job, db, cfg) -> dict:
     _write(os.path.join(jf, "extracted.txt"), extracted)
     # Default the Step-5 input; the review gate may overwrite this on submit.
     _write(os.path.join(jf, "bulk-input-english.txt"), extracted)
+    # Structured form (with per-stock confidence) for the review UI. Downstream
+    # keeps reading the text above; only the extract gate reads this JSON.
+    import json as _json
+    items = res.get("items") or []
+    _write(os.path.join(jf, "extracted.json"), _json.dumps({"items": items}, ensure_ascii=False, indent=2))
     return {"output_paths": {"extracted": os.path.join(jf, "extracted.txt")}}
 
 

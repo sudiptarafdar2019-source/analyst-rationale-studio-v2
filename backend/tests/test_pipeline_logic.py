@@ -56,14 +56,28 @@ class TestStep05Csv:
         assert "1475" in entries[0][1]
         assert entries[1][0] == "TCS"
 
-    def test_deduplicate_keeps_first(self):
+    def test_deduplicate_keeps_distinct_views_same_stock(self):
+        # Different views on the SAME stock must each survive as a separate entry.
         rows = [
             {"INPUT STOCK": "RELIANCE", "ANALYSIS": "a"},
             {"INPUT STOCK": "RELIANCE", "ANALYSIS": "b"},
             {"INPUT STOCK": "TCS", "ANALYSIS": "c"},
         ]
         out = deduplicate_stocks(rows)
-        assert [r["INPUT STOCK"] for r in out] == ["RELIANCE", "TCS"]
+        assert [(r["INPUT STOCK"], r["ANALYSIS"]) for r in out] == [
+            ("RELIANCE", "a"), ("RELIANCE", "b"), ("TCS", "c"),
+        ]
+
+    def test_deduplicate_drops_only_exact_repeats(self):
+        # Same stock AND same analysis (whitespace/case-insensitive) is a true
+        # duplicate (e.g. chunk-overlap artefact) and is dropped.
+        rows = [
+            {"INPUT STOCK": "RELIANCE", "ANALYSIS": "Hold, target 1475"},
+            {"INPUT STOCK": "RELIANCE", "ANALYSIS": "hold,   target 1475"},
+            {"INPUT STOCK": "RELIANCE", "ANALYSIS": "Now buy"},
+        ]
+        out = deduplicate_stocks(rows)
+        assert [r["ANALYSIS"] for r in out] == ["Hold, target 1475", "Now buy"]
 
 
 # --- Step 7: master-file matching ------------------------------------------

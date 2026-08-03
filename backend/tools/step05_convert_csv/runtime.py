@@ -1,11 +1,14 @@
 """Runtime for Step 5 — Convert to CSV.
 
-Ported verbatim from the reference (deterministic parse — no AI). Parses
-bulk-input-english.txt into DATE,TIME,INPUT STOCK,ANALYSIS rows, splits
-multi-stock lines, cleans symbols, dedupes.
+Deterministic, no AI. Step 4 now emits structured JSON, so we build the CSV
+straight from extracted.json (stock + verbatim analysis) — no fragile
+"first line = stock, next line = analysis" text parsing. The old text parser is
+kept as a fallback for legacy jobs (extracted.json absent). Either way we split
+multi-stock lines, clean symbols and dedupe (distinct views preserved).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 
@@ -133,17 +136,50 @@ def split_and_clean_stocks(stock_line):
     return cleaned_stocks
 
 
+def _norm_analysis(text):
+    """Collapse whitespace + lowercase so only genuinely identical text collides."""
+    return re.sub(r"\s+", " ", str(text if text is not None else "")).strip().lower()
+
+
 def deduplicate_stocks(rows):
+    """Keep every DISTINCT view. Two rows are duplicates only when BOTH the stock
+    AND the analysis text are identical — so different views on the same stock
+    (e.g. Tata Steel 'buy' early, 'hold, avoid at current levels' later) each
+    survive as a separate rationale entry. Only exact repeats (e.g. an artefact
+    of chunk overlap in extraction) are dropped."""
     seen = set()
     unique_rows = []
     for row in rows:
-        stock = row["INPUT STOCK"]
-        if stock not in seen:
-            seen.add(stock)
+        key = (row["INPUT STOCK"], _norm_analysis(row.get("ANALYSIS", "")))
+        if key not in seen:
+            seen.add(key)
             unique_rows.append(row)
         else:
-            print(f"⚠️ Removing duplicate: {stock}")
+            print(f"⚠️ Removing exact duplicate view: {row['INPUT STOCK']}")
     return unique_rows
+
+
+def load_extracted_items(job_folder):
+    """(stock, verbatim analysis) pairs from extracted.json — the structured Step-4
+    output (as edited at the review gate). Returns None when it isn't present, so
+    the caller can fall back to the legacy text parser."""
+    path = os.path.join(job_folder, "extracted.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        items = data.get("items") if isinstance(data, dict) else data
+        pairs = []
+        for it in items or []:
+            stock = str(it.get("stock", "")).strip()
+            analysis = str(it.get("analysis", "")).strip()
+            if stock and analysis:
+                pairs.append((stock, analysis))
+        return pairs or None
+    except Exception as exc:
+        print(f"⚠️ Could not read extracted.json ({exc}); falling back to text.")
+        return None
 
 
 def run(job_folder, call_date, call_time):
@@ -151,24 +187,32 @@ def run(job_folder, call_date, call_time):
     print("STEP 5: CONVERT TO CSV")
     print("=" * 60)
     try:
-        input_file = os.path.join(job_folder, "bulk-input-english.txt")
         analysis_folder = os.path.join(job_folder, "analysis")
         os.makedirs(analysis_folder, exist_ok=True)
         output_file = os.path.join(analysis_folder, "bulk-input.csv")
-        if not os.path.exists(input_file):
-            return {"success": False, "error": f"Translated file not found: {input_file}"}
-        with open(input_file, "r", encoding="utf-8") as f:
-            input_text = f.read()
-        entries = parse_bulk_input(input_text)
+
+        # Preferred path: build straight from the structured JSON (no text parsing).
+        entries = load_extracted_items(job_folder)
+        if entries is not None:
+            print(f"📦 Using structured extracted.json ({len(entries)} entries)")
+        else:
+            # Legacy fallback: parse the STOCK\\nanalysis text.
+            input_file = os.path.join(job_folder, "bulk-input-english.txt")
+            if not os.path.exists(input_file):
+                return {"success": False, "error": f"Extracted input not found: {input_file}"}
+            with open(input_file, "r", encoding="utf-8") as f:
+                input_text = f.read()
+            entries = parse_bulk_input(input_text)
         if not entries:
             return {"success": False, "error": "No stock entries found in input."}
+
         rows = []
         for stock_line, analysis in entries:
             for symbol in split_and_clean_stocks(stock_line):
                 rows.append({"DATE": call_date, "TIME": call_time, "INPUT STOCK": symbol, "ANALYSIS": analysis})
         rows = deduplicate_stocks(rows)
         if not rows:
-            return {"success": False, "error": "No valid stocks extracted from input text"}
+            return {"success": False, "error": "No valid stocks extracted from input"}
         df = pd.DataFrame(rows)
         df.to_csv(output_file, index=False, encoding="utf-8-sig")
         print(f"✅ {len(df)} stock entries → {output_file}")

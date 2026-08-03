@@ -356,90 +356,102 @@ function ArtifactPreview({ jobId, step, stepStatus, signed = false }: { jobId: s
 }
 
 /* ----------------------------- extract gate ----------------------------- */
-// Pixel position of the caret inside a <textarea> (mirror-div technique).
-function caretCoords(ta: HTMLTextAreaElement, pos: number): { left: number; top: number; lh: number } {
-  const style = getComputedStyle(ta);
-  const div = document.createElement("div");
-  const props = ["boxSizing", "width", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
-    "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "fontStyle",
-    "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "textAlign",
-    "textTransform", "textIndent", "letterSpacing", "wordSpacing"];
-  props.forEach((pr) => { (div.style as unknown as Record<string, string>)[pr] = (style as unknown as Record<string, string>)[pr]; });
-  div.style.position = "absolute"; div.style.visibility = "hidden";
-  div.style.whiteSpace = "pre-wrap"; div.style.wordWrap = "break-word";
-  div.style.width = ta.clientWidth + "px";
-  div.textContent = ta.value.substring(0, pos);
-  const span = document.createElement("span");
-  span.textContent = ta.value.substring(pos) || ".";
-  div.appendChild(span);
-  document.body.appendChild(div);
-  const spanTop = span.offsetTop, spanLeft = span.offsetLeft;
-  document.body.removeChild(div);
-  const rect = ta.getBoundingClientRect();
-  const lh = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
-  return { left: rect.left + spanLeft - ta.scrollLeft, top: rect.top + spanTop - ta.scrollTop, lh };
+type Confidence = "high" | "moderate" | "low";
+interface ExtractItem { stock: string; analysis: string; confidence: Confidence }
+
+const CONF_META: Record<Confidence, { label: string; badge: string; dot: string }> = {
+  high: { label: "High", badge: "border-emerald-200 bg-emerald-50 text-emerald-700", dot: "#10b981" },
+  moderate: { label: "Moderate", badge: "border-amber-200 bg-amber-50 text-amber-700", dot: "#f59e0b" },
+  low: { label: "Low", badge: "border-rose-200 bg-rose-50 text-rose-700", dot: "#f43f5e" },
+};
+const asConfidence = (v: unknown): Confidence =>
+  v === "high" || v === "moderate" || v === "low" ? v : "moderate";
+
+function ConfidenceSelect({ value, onChange }: { value: Confidence; onChange: (c: Confidence) => void }) {
+  const m = CONF_META[value];
+  return (
+    <div className={`relative shrink-0 rounded-full border ${m.badge}`} title="AI confidence — how sure the model is about the analyst, stock and view">
+      <span className="pointer-events-none absolute left-2.5 top-1/2 h-1.5 w-1.5 -translate-y-1/2 rounded-full" style={{ background: m.dot }} />
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value as Confidence)}
+        className="cursor-pointer appearance-none bg-transparent py-1 pl-5 pr-5 text-[11px] font-semibold outline-none"
+      >
+        <option value="high">High</option>
+        <option value="moderate">Moderate</option>
+        <option value="low">Low</option>
+      </select>
+      <ChevronRight size={11} className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 rotate-90 opacity-60" />
+    </div>
+  );
+}
+
+function InsertRow({ onClick }: { onClick: () => void }) {
+  return (
+    <div className="group relative flex h-5 items-center justify-center">
+      <span className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-transparent transition group-hover:bg-brand/20" />
+      <button
+        type="button"
+        onClick={onClick}
+        className="relative z-10 inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-400 shadow-sm transition hover:border-brand/40 hover:text-brand-700"
+      >
+        <Plus size={11} /> Insert stock
+      </button>
+    </div>
+  );
+}
+
+function StockCard({ item, index, onChange, onRemove }:
+  { item: ExtractItem; index: number; onChange: (patch: Partial<ExtractItem>) => void; onRemove: () => void }) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm transition hover:border-slate-300">
+      <div className="flex items-center gap-2">
+        <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-slate-100 text-[11px] font-bold text-slate-500">{index + 1}</span>
+        <div className="flex-1 rounded-lg border border-slate-200 transition focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/20">
+          <StockSymbolCell value={item.stock} onChange={(v) => onChange({ stock: v })} onPick={(h) => onChange({ stock: h.symbol })} />
+        </div>
+        <ConfidenceSelect value={item.confidence} onChange={(c) => onChange({ confidence: c })} />
+        <button type="button" onClick={onRemove} title="Remove this stock"
+          className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-slate-300 transition hover:bg-slate-100 hover:text-danger"><Trash2 size={14} /></button>
+      </div>
+      <textarea
+        value={item.analysis}
+        onChange={(e) => onChange({ analysis: e.target.value })}
+        placeholder="Analyst's view — levels, targets, stop-loss, holding period…"
+        rows={3}
+        spellCheck={false}
+        className="mt-2 w-full resize-y rounded-lg border border-slate-200 bg-slate-50/50 px-3 py-2 text-sm leading-relaxed outline-none transition focus:border-brand focus:bg-white focus:ring-2 focus:ring-brand/20"
+      />
+    </div>
+  );
 }
 
 function ExtractGate({ jobId, onDone, reedit = false }: { jobId: string; onDone: () => void; reedit?: boolean }) {
-  const [text, setText] = useState("");
+  const [items, setItems] = useState<ExtractItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const taRef = useRef<HTMLTextAreaElement>(null);
-  const [sugg, setSugg] = useState<MasterHit[]>([]);
-  const [suggPos, setSuggPos] = useState<{ left: number; top: number } | null>(null);
-  const lineRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
-  const tRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    api.get<{ text: string }>(`/jobs/${jobId}/review/extract`).then((r) => setText(r.text)).catch(() => toast.error("Could not load extracted text")).finally(() => setLoading(false));
+    api.get<{ items: ExtractItem[] }>(`/jobs/${jobId}/review/extract`)
+      .then((r) => setItems((r.items || []).map((it) => ({ ...it, confidence: asConfidence(it.confidence) }))))
+      .catch(() => toast.error("Could not load extracted calls"))
+      .finally(() => setLoading(false));
   }, [jobId]);
 
-  const closeSugg = () => { setSugg([]); setSuggPos(null); };
-
-  // Whenever the caret moves / text changes, decide if the current line looks
-  // like a stock heading and, if so, search the scrip master for suggestions.
-  const evaluate = () => {
-    const ta = taRef.current;
-    if (!ta) return;
-    const caret = ta.selectionStart;
-    const val = ta.value;
-    const start = val.lastIndexOf("\n", caret - 1) + 1;
-    const nl = val.indexOf("\n", caret);
-    const end = nl === -1 ? val.length : nl;
-    lineRef.current = { start, end };
-    const lineText = val.slice(start, end).trim();
-    const words = lineText.split(/\s+/).filter(Boolean).length;
-    const looksHeading = lineText.length >= 1 && lineText.length <= 50 && words <= 6 && !lineText.includes(".");
-    window.clearTimeout(tRef.current);
-    if (!looksHeading) { closeSugg(); return; }
-    tRef.current = window.setTimeout(async () => {
-      try {
-        const r = await api.get<MasterHit[]>(`/tools/master-search?q=${encodeURIComponent(lineText)}&limit=8`);
-        if (r.length) { setSugg(r); setSuggPos(caretCoords(ta, caret)); }
-        else closeSugg();
-      } catch { closeSugg(); }
-    }, 220);
-  };
-
-  const pick = (h: MasterHit) => {
-    const ta = taRef.current;
-    if (!ta) return;
-    const { start, end } = lineRef.current;
-    const insert = h.symbol;
-    const next = text.slice(0, start) + insert + text.slice(end);
-    setText(next);
-    closeSugg();
-    requestAnimationFrame(() => {
-      ta.focus();
-      const c = start + insert.length;
-      ta.setSelectionRange(c, c);
-    });
-  };
+  const setItem = (i: number, patch: Partial<ExtractItem>) =>
+    setItems((xs) => xs.map((x, idx) => (idx === i ? { ...x, ...patch } : x)));
+  const removeItem = (i: number) => setItems((xs) => xs.filter((_, idx) => idx !== i));
+  const insertAt = (i: number) =>
+    setItems((xs) => { const c = [...xs]; c.splice(i, 0, { stock: "", analysis: "", confidence: "moderate" }); return c; });
 
   const submit = async () => {
+    const payload = items
+      .map((x) => ({ stock: x.stock.trim(), analysis: x.analysis.trim(), confidence: x.confidence }))
+      .filter((x) => x.stock && x.analysis);
+    if (payload.length === 0) { toast.error("Add at least one stock with its analysis."); return; }
     setSaving(true);
     try {
-      await api.post(`/jobs/${jobId}/review/extract${reedit ? "/reedit" : ""}`, { text });
+      await api.post(`/jobs/${jobId}/review/extract${reedit ? "/reedit" : ""}`, { items: payload });
       toast.success(reedit ? "Saved — re-running from step 5" : "Saved — resuming from step 5");
       setTimeout(onDone, 400);
     } catch (e) { toast.error(e instanceof ApiError ? e.message : "Save failed"); } finally { setSaving(false); }
@@ -448,34 +460,29 @@ function ExtractGate({ jobId, onDone, reedit = false }: { jobId: string; onDone:
   return (
     <div className={`card p-5 ${reedit ? "border-brand/30" : "border-amber-200"}`}>
       <GateHeader title={reedit ? "Reviewed — Extract analysis" : "Review extracted stock calls"}
-        hint={reedit ? "Edit this already-reviewed file for small fixes (no AI re-generation). Saving re-runs every later step and rebuilds their output. Tip: type a stock name on its line to pick the exact scrip." : "Each stock on its own line, followed by its analysis. Type a stock name on its line to pick the exact scrip from the master — this is what the rest of the pipeline parses."} />
-      {loading ? <Loader2 className="animate-spin text-slate-300" /> : (
-        <textarea
-          ref={taRef}
-          className="input mt-3 h-[60vh] w-full font-mono text-sm"
-          value={text}
-          spellCheck={false}
-          onChange={(e) => { setText(e.target.value); evaluate(); }}
-          onKeyUp={(e) => { if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) evaluate(); if (e.key === "Escape") closeSugg(); }}
-          onClick={evaluate}
-          onScroll={closeSugg}
-          onBlur={() => setTimeout(closeSugg, 150)}
-        />
-      )}
-      {suggPos && sugg.length > 0 && (
-        <div style={{ position: "fixed", left: suggPos.left, top: suggPos.top + 18, width: 320 }}
-          className="z-50 max-h-64 overflow-auto rounded-xl border border-slate-200 bg-white py-1 text-left shadow-xl">
-          <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">Pick a stock from the master</div>
-          {sugg.map((h, k) => (
-            <button key={k} type="button" onMouseDown={(e) => { e.preventDefault(); pick(h); }}
-              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-slate-50">
-              <span className="min-w-0 truncate"><span className="font-semibold text-slate-700">{h.symbol}</span> <span className="text-slate-400">{h.listed_name}</span></span>
-              <span className="shrink-0 text-[10px] text-slate-400">{h.exchange} · {h.security_id}</span>
-            </button>
+        hint={reedit
+          ? "Edit any card, drop a wrong call, or insert one the AI missed, then save (no AI re-generation). Saving re-runs every later step and rebuilds their output."
+          : "One card per stock: name/symbol on top with the AI's confidence, the analyst's view below. Edit freely, remove wrong calls, or use “Insert stock” to add one the AI missed anywhere in the list. Type in the name box to pick the exact scrip from the master."} />
+      {loading ? (
+        <div className="mt-4 grid h-40 place-items-center"><Loader2 className="animate-spin text-slate-300" /></div>
+      ) : (
+        <div className="mt-3">
+          <InsertRow onClick={() => insertAt(0)} />
+          {items.map((it, i) => (
+            <div key={i}>
+              <StockCard item={it} index={i} onChange={(patch) => setItem(i, patch)} onRemove={() => removeItem(i)} />
+              <InsertRow onClick={() => insertAt(i + 1)} />
+            </div>
           ))}
+          {items.length === 0 && (
+            <div className="rounded-xl border border-dashed border-slate-200 py-10 text-center text-sm text-slate-400">
+              No stock calls extracted. Use “Add stock” to add one.
+            </div>
+          )}
         </div>
       )}
-      <div className="mt-4 flex justify-end">
+      <div className="mt-4 flex items-center justify-between">
+        <button type="button" className="btn-ghost" disabled={loading} onClick={() => insertAt(items.length)}><Plus size={16} /> Add stock</button>
         <button className="btn-primary" disabled={saving || loading} onClick={submit}>{saving && <Loader2 size={16} className="animate-spin" />} {reedit ? "Save & start from here" : "Save & Continue"} <ChevronRight size={16} /></button>
       </div>
     </div>
@@ -584,7 +591,7 @@ function MappingGate({ jobId, onDone, reedit = false }: { jobId: string; onDone:
   return (
     <div className={`card p-5 ${reedit ? "border-brand/30" : "border-amber-200"}`}>
       <GateHeader title={reedit ? "Reviewed — Map master file" : "Review stock mapping"}
-        hint={reedit ? "Edit this already-reviewed mapping for small fixes. Saving re-runs every later step and rebuilds their output." : "Unmatched rows are highlighted. In STOCK SYMBOL, type a symbol or name to search the scrip master — picking a result fills Security ID, Exchange and the names. Every field stays editable."} />
+        hint={reedit ? "Edit this already-reviewed mapping for small fixes. Saving re-runs every later step and rebuilds their output." : "Unmatched rows are amber; fuzzy matches are yellow — verify these against the suggested master listings before continuing. In STOCK SYMBOL, type a symbol or name to search the scrip master — picking a result fills Security ID, Exchange and the names. Every field stays editable."} />
       {loading ? <Loader2 className="animate-spin text-slate-300" /> : (
         <div className="mt-3 max-h-[68vh] overflow-auto rounded-xl border border-slate-200">
           <table className="w-full border-collapse text-sm">
@@ -594,8 +601,11 @@ function MappingGate({ jobId, onDone, reedit = false }: { jobId: string; onDone:
             <tbody>
               {rows.map((r, i) => {
                 const unmatched = !String(r["SECURITY ID"] ?? "").trim() || !String(r["STOCK SYMBOL"] ?? "").trim();
+                const conf = String(r["MATCH CONFIDENCE"] ?? "").toLowerCase();
+                const alts = String(r["ALTERNATES"] ?? "").trim();
+                const verify = !unmatched && conf === "low";       // fuzzy-only: confirm the security
                 return (
-                  <tr key={i} className={unmatched ? "bg-amber-50" : "odd:bg-white even:bg-slate-50/40"}>
+                  <tr key={i} className={unmatched ? "bg-amber-50" : verify ? "bg-yellow-50" : "odd:bg-white even:bg-slate-50/40"}>
                     {MAP_COLS.map((c) => (
                       <td key={c} className="border-b border-slate-100 p-0 align-top">
                         {c === "STOCK SYMBOL" ? (
@@ -605,8 +615,20 @@ function MappingGate({ jobId, onDone, reedit = false }: { jobId: string; onDone:
                             onPick={(h) => setRows((rs) => rs.map((row, idx) => idx === i ? {
                               ...row, "STOCK SYMBOL": h.symbol, "SECURITY ID": h.security_id, "EXCHANGE": h.exchange,
                               "LISTED NAME": h.listed_name, "SHORT NAME": h.short_name, "INSTRUMENT": h.instrument,
+                              "MATCH CONFIDENCE": "high", "MATCH METHOD": "manual", "ALTERNATES": "",
                             } : row))}
                           />
+                        ) : c === "INPUT STOCK" ? (
+                          <div>
+                            <input value={r[c] ?? ""} onChange={(e) => setCell(i, c, e.target.value)}
+                              className="w-full bg-transparent px-2 py-1.5 text-xs outline-none focus:bg-brand-50" />
+                            {!unmatched && (conf === "low" || conf === "medium") && (
+                              <div className={`px-2 pb-1 text-[10px] leading-tight ${conf === "low" ? "text-amber-700" : "text-slate-400"}`}>
+                                {conf === "low" ? "⚠ Fuzzy match — verify security" : "≈ Partial match"}
+                                {alts && <> · other listings: <span className="text-slate-500">{alts}</span></>}
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <input value={r[c] ?? ""} onChange={(e) => setCell(i, c, e.target.value)}
                             className="w-full bg-transparent px-2 py-1.5 text-xs outline-none focus:bg-brand-50" />

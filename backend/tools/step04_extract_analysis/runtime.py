@@ -1,18 +1,106 @@
 """Runtime for Step 4 — Extract Analysis (via ai_router).
 
-Ported from the reference extract tool. Keeps the line-respecting chunker, the
-read-only overlap context, and `_normalise_blocks` enforcing the strict
-STOCK\\nanalysis output shape. Large default chunk => one call for normal inputs.
+The model now returns STRICT JSON — a list of {stock, analysis, confidence} — so
+the review UI can render an editable, per-stock structured view with a confidence
+badge. Downstream is unchanged: `items_to_text()` renders the classic
+STOCK\\nanalysis text (which Step 5 parses), so only the review layer sees JSON.
+
+Keeps the line-respecting chunker and the read-only overlap context. JSON parsing
+is tolerant, and falls back to the old text-block parsing so a model that ignores
+the JSON instruction never hard-fails the pipeline.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 
 from services import ai_router
+from tools._identity import identity_block
 from tools.step04_extract_analysis.schema import get_effective_config, parse_aliases
 
 TASK = "extract"
+
+_VALID_CONF = {"high", "moderate", "low"}
+
+
+def coerce_confidence(value) -> str:
+    s = str(value or "").strip().lower()
+    if s in _VALID_CONF:
+        return s
+    if s in ("medium", "mid", "med"):
+        return "moderate"
+    return "moderate"
+
+
+def parse_items(raw: str) -> list[dict] | None:
+    """Parse a model response into [{stock, analysis, confidence}].
+
+    Tolerant: accepts a bare JSON array, a fenced array, or an object wrapping the
+    list under a common key. Returns None only when no JSON list can be found (the
+    caller then falls back to text-block parsing).
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    text = re.sub(r"^```[a-zA-Z]*\s*", "", text).strip()
+    text = re.sub(r"\s*```$", "", text).strip()
+    data = None
+    try:
+        data = json.loads(text)
+    except Exception:
+        m = re.search(r"\[.*\]", text, re.DOTALL)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+            except Exception:
+                data = None
+    if data is None:
+        return None
+    if isinstance(data, dict):
+        for k in ("stocks", "items", "calls", "data", "result", "results"):
+            if isinstance(data.get(k), list):
+                data = data[k]
+                break
+        else:
+            data = [data]
+    if not isinstance(data, list):
+        return None
+    items: list[dict] = []
+    for el in data:
+        if not isinstance(el, dict):
+            continue
+        stock = str(el.get("stock") or el.get("symbol") or el.get("name") or "").strip()
+        analysis = str(el.get("analysis") or el.get("view") or el.get("rationale") or "").strip()
+        if not stock or not analysis:
+            continue
+        items.append({"stock": stock, "analysis": analysis,
+                      "confidence": coerce_confidence(el.get("confidence"))})
+    return items
+
+
+def items_to_text(items: list[dict]) -> str:
+    """Render items as the STOCK\\nanalysis text that Step 5 parses. Analysis is
+    flattened to one line so the deterministic parser is unambiguous."""
+    parts: list[str] = []
+    for it in items or []:
+        stock = str(it.get("stock", "")).strip()
+        analysis = " ".join(str(it.get("analysis", "")).split())
+        if stock and analysis:
+            parts.append(f"{stock}\n{analysis}")
+    return "\n\n".join(parts).strip()
+
+
+def text_to_items(text: str) -> list[dict]:
+    """Fallback: parse classic STOCK\\nanalysis blocks into items (confidence
+    'moderate'). Used for legacy jobs and when a model ignores the JSON format."""
+    items: list[dict] = []
+    for blk in re.split(r"\n[ \t]*\n+", _normalise_blocks(text or "")):
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            continue
+        items.append({"stock": lines[0], "analysis": " ".join(lines[1:]), "confidence": "moderate"})
+    return items
 
 _PREAMBLE_RX = re.compile(
     r"^(?:here(?:'s| is)|below is|the (?:extracted|reformatted|following))[^\n]*\n+",
@@ -98,16 +186,13 @@ def extract(text: str, overrides: dict | None = None) -> dict:
     aliases = parse_aliases(cfg.get("aliases", ""))
     base_prompt = cfg.get("system_prompt") or ""
 
-    alias_lines = "\n".join(f"  • {a}" for a in aliases) or "  (none configured)"
-    header = (
-        f"TARGET ANALYST: {target or '(unspecified — extract the firm analyst)'}\n"
-        f"ALIASES (all refer to the SAME person — treat as one speaker):\n{alias_lines}\n\n"
-    )
-    system_prompt = header + base_prompt
+    # Same identity block Step 3 used to label speakers, so extraction filters on
+    # exactly the same notion of "who is the target".
+    system_prompt = identity_block(target, aliases) + "\n" + base_prompt
 
     chunks = _split_into_chunks(text, chunk_chars)
     print(f"📈 [step04_extract_analysis] {provider}/{model} — {len(chunks)} chunk(s), target={target or '—'}")
-    arranged_parts: list[str] = []
+    all_items: list[dict] = []
 
     for i, chunk in enumerate(chunks, start=1):
         if i > 1 and overlap_lines > 0:
@@ -124,18 +209,23 @@ def extract(text: str, overrides: dict | None = None) -> dict:
         try:
             out = ai_router.chat(provider, model, system_prompt, feed, max_tokens, temperature)
         except Exception as exc:
-            return {"success": False, "arranged_text": "", "error": str(exc)}
-        if out:
-            arranged_parts.append(out)
+            return {"success": False, "arranged_text": "", "items": [], "error": str(exc)}
+        if not out:
+            continue
+        # Prefer JSON; fall back to text-block parsing so we never hard-fail.
+        items = parse_items(out)
+        if items is None:
+            items = text_to_items(out)
+        all_items.extend(items)
         if i < len(chunks) and sleep_secs > 0:
             time.sleep(sleep_secs)
 
-    if not arranged_parts:
-        return {"success": False, "arranged_text": "",
+    if not all_items:
+        return {"success": False, "arranged_text": "", "items": [],
                 "error": f"No {target or 'analyst'} calls found in any chunk."}
 
-    arranged = _normalise_blocks("\n\n".join(arranged_parts))
-    return {"success": True, "arranged_text": arranged, "error": None}
+    arranged = items_to_text(all_items)
+    return {"success": True, "arranged_text": arranged, "items": all_items, "error": None}
 
 
 def run(text: str, overrides: dict | None = None) -> dict:
