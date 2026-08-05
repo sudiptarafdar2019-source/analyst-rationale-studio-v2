@@ -8,6 +8,7 @@ import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
 import Profile from "./pages/Profile";
 import MediaPresence from "./pages/MediaPresence";
+import MediaSchedule from "./pages/MediaSchedule";
 import AiRationale from "./pages/AiRationale";
 import WorkPage from "./pages/WorkPage";
 import PendingReview from "./pages/PendingReview";
@@ -47,6 +48,7 @@ export default function App() {
         >
           <Route path="/" element={<Dashboard />} />
           <Route path="/media-presence" element={<MediaPresence />} />
+          <Route path="/media-schedule" element={<MediaSchedule />} />
           <Route path="/ai-rationale" element={<AiRationale />} />
           <Route path="/ai-rationale/:jobId" element={<WorkPage />} />
           <Route path="/generate-chart" element={<GenerateChart />} />

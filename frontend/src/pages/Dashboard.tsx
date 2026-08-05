@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
-  CheckCircle2, ChevronRight, ClipboardCheck, Clock, Layers, LineChart as LineChartIcon,
-  Loader2, Radio, Save, ShieldCheck, Sparkles, XCircle,
+  AlertTriangle, Ban, CalendarClock, CheckCircle2, ChevronRight, ClipboardCheck, Clock, Layers,
+  LineChart as LineChartIcon, Loader2, Radio, Save, ShieldCheck, Sparkles, XCircle,
 } from "lucide-react";
 import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart,
@@ -115,8 +115,15 @@ function buildSeries(rows: JobRow[], fromStr: string, toStr: string) {
   });
 }
 
+interface PendingTask {
+  schedule_id: string; date: string; title: string | null; platform_name: string | null;
+  start_time: string; end_time: string; reason: string; message: string; link: string; job_id: string | null;
+}
+interface ScheduleStats { schedules: number; success: number; cancelled: number; pending: number }
+
 export default function Dashboard() {
   const user = useAuthStore((s) => s.user)!;
+  const navigate = useNavigate();
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.get<JobRow[]>("/jobs") });
   const rows = jobs.data ?? [];
 
@@ -129,6 +136,18 @@ export default function Dashboard() {
     const r = presetRange(key);
     setFrom(r.from); setTo(r.to); setPreset(key);
   };
+
+  const schedQs = (() => {
+    const q = new URLSearchParams();
+    if (from) q.set("from", from);
+    if (to) q.set("to", to);
+    const s = q.toString();
+    return s ? `?${s}` : "";
+  })();
+  const stats = useQuery({ queryKey: ["schedule-stats", from, to], queryFn: () => api.get<ScheduleStats>(`/schedules/stats${schedQs}`) });
+  const pending = useQuery({ queryKey: ["pending-tasks"], queryFn: () => api.get<PendingTask[]>("/schedules/pending-tasks"), refetchInterval: 60000 });
+  const st = stats.data ?? { schedules: 0, success: 0, cancelled: 0, pending: 0 };
+  const tasks = pending.data ?? [];
 
   const { byStatus, statusData, series, total, recent } = useMemo(() => {
     const inRange = rows.filter((r) => {
@@ -198,6 +217,9 @@ export default function Dashboard() {
             className={dateInput} aria-label="To date" />
         </div>
       </div>
+
+      {/* Pending tasks — surfaced at the top so alerts aren't missed */}
+      {tasks.length > 0 && <PendingTasksCard tasks={tasks} onOpen={(link) => navigate(link)} />}
 
       {jobs.isLoading ? (
         <div className="grid h-40 place-items-center"><Loader2 className="animate-spin text-slate-300" /></div>
@@ -292,6 +314,20 @@ export default function Dashboard() {
             )}
           </div>
 
+          {/* Media schedule stats */}
+          <div className="card p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Media schedule</h3>
+              <Link to="/media-schedule" className="inline-flex items-center gap-1 text-xs font-medium text-brand hover:underline">Open calendar <ChevronRight size={13} /></Link>
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <SchedTile label="Scheduled" value={st.schedules} icon={CalendarClock} cls="bg-slate-100 text-slate-700" />
+              <SchedTile label="Successful" value={st.success} icon={CheckCircle2} cls="bg-emerald-50 text-emerald-700" />
+              <SchedTile label="Cancelled" value={st.cancelled} icon={Ban} cls="bg-red-50 text-red-700" />
+            </div>
+            <p className="mt-3 text-xs text-slate-400">A show is “successful” once an entry is added and it isn’t cancelled.</p>
+          </div>
+
           {/* Recent + quick actions */}
           <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
             <div className="card overflow-hidden">
@@ -343,6 +379,45 @@ function StatusPill({ status }: { status: JobStatus }) {
       <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: m.color }} />
       {m.label}
     </span>
+  );
+}
+
+function PendingTasksCard({ tasks, onOpen }: { tasks: PendingTask[]; onOpen: (link: string) => void }) {
+  return (
+    <div className="card overflow-hidden border-amber-200">
+      <div className="flex items-center justify-between border-b border-amber-100 bg-amber-50/50 px-5 py-3">
+        <h3 className="inline-flex items-center gap-2 text-sm font-semibold text-amber-800"><AlertTriangle size={16} className="text-amber-500" /> Pending tasks</h3>
+        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-700">{tasks.length}</span>
+      </div>
+      <ul className="max-h-80 divide-y divide-slate-100 overflow-auto">
+        {tasks.map((t) => (
+          <li key={t.schedule_id + t.date}>
+            <button onClick={() => onOpen(t.link)} className="flex w-full items-start gap-3 px-5 py-4 text-left transition hover:bg-amber-50/50">
+              <span className="mt-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-amber-50 text-amber-600">
+                {t.reason === "stuck" ? <AlertTriangle size={16} /> : <Clock size={16} />}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-slate-800">{t.platform_name ?? "Show"} · {t.start_time}–{t.end_time}</div>
+                <div className="mt-1 text-[13px] leading-relaxed text-slate-600">{t.message}</div>
+                <div className="mt-1 text-[11px] text-slate-400">{t.date}</div>
+              </div>
+              <ChevronRight size={16} className="mt-1 shrink-0 text-slate-300" />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function SchedTile({ label, value, icon: Icon, cls }:
+  { label: string; value: number; icon: typeof CalendarClock; cls: string }) {
+  return (
+    <div className="rounded-xl border border-slate-100 p-3">
+      <span className={`grid h-8 w-8 place-items-center rounded-lg ${cls}`}><Icon size={16} /></span>
+      <div className="mt-2 text-xl font-bold tabular-nums">{value}</div>
+      <div className="text-[11px] text-slate-500">{label}</div>
+    </div>
   );
 }
 

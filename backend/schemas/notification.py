@@ -12,6 +12,7 @@ class NotificationOut(BaseModel):
 
     id: uuid.UUID
     job_id: uuid.UUID | None = None
+    link: str | None = None
     kind: str
     title: str
     body: str | None = None

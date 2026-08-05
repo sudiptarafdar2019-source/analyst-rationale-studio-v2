@@ -1,6 +1,7 @@
 import {
   Activity,
   BarChart3,
+  CalendarClock,
   FileBox,
   FileText,
   ClipboardCheck,
@@ -37,7 +38,10 @@ export const NAV_GROUPS: NavGroup[] = [
   { heading: "Dashboard", items: [{ label: "Dashboard", to: "/", icon: LayoutDashboard }] },
   {
     heading: "Media Presence",
-    items: [{ label: "Media Presence", to: "/media-presence", icon: Radio }],
+    items: [
+      { label: "Media Presence", to: "/media-presence", icon: Radio },
+      { label: "Media Schedule", to: "/media-schedule", icon: CalendarClock },
+    ],
   },
   {
     heading: "Rationale Tools",

@@ -8,6 +8,7 @@ endpoint (job_files is not web-served). Pipeline control lives in jobs_pipeline.
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
 import shutil
 import uuid
@@ -21,8 +22,13 @@ from core.config import settings
 from core.deps import get_current_user
 from core.permissions import has_perm, require_perm
 from services import activity
+from services import schedule as schedule_service
+from services.alerts import PENDING_KINDS as ALERT_KINDS
 from db.enums import JobStatus, UploadedFileType, UserRole
-from db.models import Analyst, Channel, Job, JobAnalyst, JobStep, Platform, UploadedFile, User
+from db.models import (
+    Analyst, Channel, Job, JobAnalyst, JobStep, MediaSchedule, MediaScheduleOccurrence,
+    Notification, Platform, UploadedFile, User,
+)
 from db.session import get_db
 from schemas.job import AnalystRef, JobDetailOut, JobListItem, JobStepOut, JobUpdateIn
 from utils.audio import parse_timecode, trim_audio
@@ -159,6 +165,8 @@ async def create_job(
     audio: UploadFile | None = File(None),
     audio_start: str | None = Form(None),
     audio_end: str | None = Form(None),
+    schedule_id: uuid.UUID | None = Form(None),
+    occurrence_date: str | None = Form(None),
     db: Session = Depends(get_db),
     user: User = Depends(require_perm("media:add")),
 ) -> JobDetailOut:
@@ -173,6 +181,18 @@ async def create_job(
     else:
         channel = _snapshot_channel(db, platform)
 
+    # Optional link back to a media-schedule occurrence.
+    sched_date = None
+    if schedule_id is not None:
+        if db.get(MediaSchedule, schedule_id) is None:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        try:
+            sched_date = dt.date.fromisoformat(occurrence_date) if occurrence_date else (
+                dt.date.fromisoformat(video_date) if video_date else None
+            )
+        except ValueError:
+            sched_date = None
+
     job = Job(
         platform_id=platform.id,
         channel_id=channel.id,
@@ -181,11 +201,22 @@ async def create_job(
         title=(title.strip() if title else None),
         video_date=(video_date or None),
         video_time=(video_time or None),
+        schedule_id=schedule_id,
+        occurrence_date=sched_date,
         status=JobStatus.pending,
         created_by=user.id,
     )
     db.add(job)
     db.flush()  # assign job.id
+
+    # Mark the schedule occurrence as fulfilled and clear any pending alert for it.
+    if schedule_id is not None and sched_date is not None:
+        row = schedule_service.get_or_create_row(db, schedule_id, sched_date)
+        row.job_id = job.id
+        row.status = "entry_added"
+        row.alerted = False
+        like = f"%_occ={schedule_id}_{sched_date.isoformat()}%"
+        db.execute(delete(Notification).where(Notification.kind.in_(ALERT_KINDS), Notification.link.like(like)))
 
     # Targets only matter when not extracting every analyst.
     _set_analysts(db, job, [] if extract_all_stocks else list(analyst_ids))
@@ -317,6 +348,19 @@ def delete_job(job_id: uuid.UUID, db: Session = Depends(get_db), user: User = De
         if uf:
             db.delete(uf)
     title = job.title or "entry"
+    # Reopen the schedule slot this entry fulfilled, so the calendar shows it as
+    # open again (and the alert sweep can re-flag it if still due).
+    if job.schedule_id and job.occurrence_date:
+        row = db.scalar(
+            select(MediaScheduleOccurrence).where(
+                MediaScheduleOccurrence.schedule_id == job.schedule_id,
+                MediaScheduleOccurrence.occ_date == job.occurrence_date,
+            )
+        )
+        if row is not None and row.status != "cancelled":
+            row.status = "scheduled"
+            row.job_id = None
+            row.alerted = False
     db.delete(job)  # job_steps / job_chart_uploads / job_analysts cascade
     db.commit()
     activity.log(db, user, "media:delete", f"Deleted media presence: {title}", entity_type="job", entity_id=job_id)

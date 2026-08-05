@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Bell, CheckCheck, CheckCircle2, ClipboardCheck } from "lucide-react";
+import { AlertTriangle, Bell, CalendarClock, CheckCheck, CheckCircle2, ClipboardCheck, Clock } from "lucide-react";
 import { api } from "../lib/api";
 
-interface Note { id: string; job_id: string | null; kind: string; title: string; body: string | null; read: boolean; created_at: string }
+interface Note { id: string; job_id: string | null; link?: string | null; kind: string; title: string; body: string | null; read: boolean; created_at: string }
 
 const META: Record<string, { icon: typeof Bell; cls: string }> = {
   review: { icon: ClipboardCheck, cls: "bg-amber-50 text-amber-600" },
   completed: { icon: CheckCircle2, cls: "bg-emerald-50 text-emerald-600" },
   failed: { icon: AlertTriangle, cls: "bg-red-50 text-red-600" },
+  schedule_pending: { icon: CalendarClock, cls: "bg-amber-50 text-amber-600" },
+  schedule_not_started: { icon: Clock, cls: "bg-amber-50 text-amber-600" },
+  step_stuck: { icon: AlertTriangle, cls: "bg-red-50 text-red-600" },
 };
 function ago(iso: string) {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -67,7 +70,12 @@ export default function NotificationBell() {
     setOpen(next);
     if (next && unread > 0) readAll.mutate();
   };
-  const go = (n: Note) => { setOpen(false); if (n.job_id) navigate(`/ai-rationale/${n.job_id}`); };
+  const go = (n: Note) => {
+    setOpen(false);
+    // Prefer the explicit deep link (e.g. straight to the pending step / schedule).
+    if (n.link) navigate(n.link);
+    else if (n.job_id) navigate(`/ai-rationale/${n.job_id}`);
+  };
 
   return (
     <div className="relative">

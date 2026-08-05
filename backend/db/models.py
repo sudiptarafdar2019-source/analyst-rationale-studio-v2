@@ -271,6 +271,11 @@ class Job(Base, TimestampMixin):
     extract_all_stocks: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=sa.false()
     )
+    # Optional link back to the media-schedule occurrence this entry fulfils.
+    schedule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("media_schedules.id", ondelete="SET NULL")
+    )
+    occurrence_date: Mapped[dt.date | None] = mapped_column(Date)
     youtube_url: Mapped[str | None] = mapped_column(Text)
     title: Mapped[str | None] = mapped_column(Text)
     video_date: Mapped[dt.date | None] = mapped_column(Date)
@@ -471,10 +476,74 @@ class Notification(Base):
     job_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE")
     )
-    kind: Mapped[str] = mapped_column(Text, nullable=False)  # review | completed | failed
+    kind: Mapped[str] = mapped_column(Text, nullable=False)  # review | completed | failed | schedule_pending | step_stuck
     title: Mapped[str] = mapped_column(Text, nullable=False)
     body: Mapped[str | None] = mapped_column(Text)
+    # Optional explicit click-through target (e.g. a media-schedule deep link).
+    # When set, the bell navigates here; otherwise it falls back to the job.
+    link: Mapped[str | None] = mapped_column(Text)
     read: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
     created_at: Mapped[dt.datetime] = mapped_column(
         sa.TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+# --- 16. media_schedules ----------------------------------------------------
+class MediaSchedule(Base, TimestampMixin):
+    """A recurring or one-off slot on the weekly media-schedule calendar.
+
+    'once' shows only on anchor_date; 'weekly' repeats on `weekday` every week
+    from anchor_date onward (occurrences are expanded on the fly per viewed week).
+    """
+
+    __tablename__ = "media_schedules"
+    __table_args__ = (
+        CheckConstraint("recurrence in ('once','weekly')", name="ck_media_schedule_recurrence"),
+        CheckConstraint("weekday between 0 and 6", name="ck_media_schedule_weekday"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    platform_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("platforms.id", ondelete="SET NULL")
+    )
+    analyst_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("analysts.id", ondelete="SET NULL")
+    )
+    title: Mapped[str | None] = mapped_column(Text)
+    start_time: Mapped[dt.time] = mapped_column(Time, nullable=False)
+    end_time: Mapped[dt.time] = mapped_column(Time, nullable=False)
+    recurrence: Mapped[str] = mapped_column(Text, nullable=False, server_default="once")
+    weekday: Mapped[int] = mapped_column(Integer, nullable=False)  # 0=Sun .. 6=Sat
+    anchor_date: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.true())
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id")
+    )
+
+
+# --- 17. media_schedule_occurrences (per-date state) ------------------------
+class MediaScheduleOccurrence(Base, TimestampMixin):
+    """Per-date state for a schedule slot — created lazily only when acted on
+    (cancelled, an entry linked, or an alert raised). Absence => still just
+    'scheduled' as implied by the template."""
+
+    __tablename__ = "media_schedule_occurrences"
+    __table_args__ = (
+        UniqueConstraint("schedule_id", "occ_date", name="uq_schedule_occurrence"),
+        CheckConstraint("status in ('scheduled','cancelled','entry_added')", name="ck_occurrence_status"),
+        sa.Index("ix_schedule_occ_date", "occ_date"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    schedule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("media_schedules.id", ondelete="CASCADE"), nullable=False
+    )
+    occ_date: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="scheduled")
+    job_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL")
+    )
+    alerted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id")
     )

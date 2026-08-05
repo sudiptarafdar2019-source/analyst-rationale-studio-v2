@@ -24,6 +24,7 @@ from api.platforms import router as platforms_router
 from api.notifications import router as notifications_router
 from api.review import router as review_router
 from api.saved import router as saved_router
+from api.schedules import router as schedules_router
 from api.tools import router as tools_router
 from api.watchlist import router as watchlist_router
 from api.users import router as users_router
@@ -109,6 +110,10 @@ def _ensure_db_schema() -> None:
         _try("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS signed_at timestamptz")
         _try("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS signed_by uuid")
         _try("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS raw_cleaned boolean NOT NULL DEFAULT false")
+        _try("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS schedule_id uuid")
+        _try("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS occurrence_date date")
+        _try("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS link text")
+        _try("ALTER TABLE media_schedules ADD COLUMN IF NOT EXISTS analyst_id uuid")
         _try("ALTER TABLE pdf_template ADD COLUMN IF NOT EXISTS design jsonb")
         for _col in ("disclaimer_text", "disclosure_text", "company_data"):
             _try(f"ALTER TABLE pdf_template DROP COLUMN IF EXISTS {_col}")
@@ -130,12 +135,33 @@ def _ensure_db_schema() -> None:
         print(f"\u26a0\ufe0f  Could not ensure DB schema automatically: {exc}")
 
 
+def _run_alert_sweep() -> None:
+    """Reconcile schedule alerts (C1-C4) against the current time."""
+    from db.session import SessionLocal
+    from services.alerts import sweep
+
+    with SessionLocal() as db:
+        sweep(db)
+
+
+async def _alert_sweep_loop() -> None:
+    """Every 5 minutes: raise due schedule alerts and auto-clear resolved ones."""
+    while True:
+        try:
+            await asyncio.to_thread(_run_alert_sweep)
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️  Alert sweep skipped: {exc}")
+        await asyncio.sleep(300)
+
+
 @app.on_event("startup")
 async def _on_startup() -> None:
     # Bridge worker-thread progress publishes onto this event loop.
     hub.bind_loop(asyncio.get_running_loop())
     # Apply pending migrations so the app self-heals after schema-changing updates.
     await asyncio.to_thread(_ensure_db_schema)
+    # Recurring schedule-alert sweep (best-effort; never blocks startup).
+    asyncio.create_task(_alert_sweep_loop())
     # Retention sweep: prune raw artifacts of rationales signed > 7 days ago.
     try:
         from services.cleanup import run_retention
@@ -166,6 +192,7 @@ app.include_router(jobs_review_router, prefix="/api")
 app.include_router(saved_router, prefix="/api")
 app.include_router(watchlist_router, prefix="/api")
 app.include_router(review_router, prefix="/api")
+app.include_router(schedules_router, prefix="/api")
 app.include_router(notifications_router, prefix="/api")
 app.include_router(ws_router)  # WS /ws/jobs/{id} (no /api prefix)
 

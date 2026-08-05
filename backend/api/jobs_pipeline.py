@@ -89,6 +89,9 @@ def start_job(
     job.status = JobStatus.running
     job.current_step = 1
     db.commit()
+    # Clear any "not started" schedule alert immediately (don't wait for the sweep).
+    from services.alerts import reconcile_job
+    reconcile_job(db, job)
     bg.add_task(pipeline.run_pipeline, job_id, 1)
     activity.log(db, user, "rationale:run", f"Started the rationale pipeline for {job.title or 'a job'}", entity_type="job", entity_id=job_id)
     return {"status": "running", "message": "Pipeline started."}

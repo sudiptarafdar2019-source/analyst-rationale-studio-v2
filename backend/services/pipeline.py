@@ -392,6 +392,8 @@ def run_pipeline(job_id, start_step: int = 1) -> None:
                 notify(db, job.created_by, job_id, "failed",
                        f"Job failed: {job.title or 'a job'}",
                        f"Failed at step {n} — {STEP_KEYS[n]}.")
+                from services.alerts import reconcile_job
+                reconcile_job(db, job)
                 return
 
             _upsert_step(db, job_id, n, StepStatus.done, log_tail=tee.tail(),
@@ -421,6 +423,8 @@ def run_pipeline(job_id, start_step: int = 1) -> None:
         notify(db, job.created_by, job_id, "completed",
                f"Rationale ready: {job.title or 'a job'}",
                "The pipeline finished and the PDF is ready.")
+        from services.alerts import reconcile_job
+        reconcile_job(db, job)
 
 
 def resume(job_id) -> None:
